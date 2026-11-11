@@ -26,6 +26,10 @@ class RowStub {
       return /class="[^"]*verdict-accepted[^"]*"/.test(this._html)
         ? { textContent: 'Accepted' } : null;
     }
+    if (selector.includes('verdict-waiting') || selector.includes('verdict-testing') || selector.includes('status-waiting')) {
+      return /class="[^"]*(?:verdict-waiting|verdict-testing|status-waiting)[^"]*"/.test(this._html)
+        ? { textContent: 'Running' } : null;
+    }
     if (selector === '.status-verdict-cell, td.status-small') {
       const m = this._html.match(
         /<td[^>]*class="[^"]*(?:status-verdict-cell|status-small)[^"]*"[^>]*>([\s\S]*?)<\/td>/i
@@ -714,3 +718,377 @@ test('fetchSubmissionSource returns null when both endpoints fail or throw', asy
 
   assert.equal(code, null);
 });
+
+// ── Historical-capture guards regression tests ───────────────────────────────
+
+test('isPendingVerdict identifies queue and in-flight judging states', async () => {
+  const { isPendingVerdict } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  assert.equal(isPendingVerdict('In queue'), true);
+  assert.equal(isPendingVerdict('Running on test 1'), true);
+  assert.equal(isPendingVerdict('Testing on test 14'), true);
+  assert.equal(isPendingVerdict('Compilation error'), true); // contains compil
+  assert.equal(isPendingVerdict('Judging'), true);
+  assert.equal(isPendingVerdict('Waiting'), true);
+
+  assert.equal(isPendingVerdict('Accepted'), false);
+  assert.equal(isPendingVerdict('OK'), false);
+  assert.equal(isPendingVerdict('Wrong answer on test 3'), false);
+  assert.equal(isPendingVerdict(null), false);
+  assert.equal(isPendingVerdict(''), false);
+});
+
+test('isPendingRow detects .verdict-waiting and status cells with in-progress verdicts', async () => {
+  const { isPendingRow } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const pendingClassRow = new RowStub('<tr><td><span class="verdict-waiting">Running</span></td></tr>');
+  assert.equal(isPendingRow(pendingClassRow), true);
+
+  const pendingTextRow = new RowStub('<tr><td class="status-verdict-cell">Running on test 5</td></tr>');
+  assert.equal(isPendingRow(pendingTextRow), true);
+
+  const inQueueRow = new RowStub('<tr><td class="status-verdict-cell">In queue</td></tr>');
+  assert.equal(isPendingRow(inQueueRow), true);
+
+  const acceptedRow = new RowStub('<tr><td><span class="verdict-accepted">Accepted</span></td></tr>');
+  assert.equal(isPendingRow(acceptedRow), false);
+
+  const wrongAnswerRow = new RowStub('<tr><td class="status-verdict-cell">Wrong answer on test 1</td></tr>');
+  assert.equal(isPendingRow(wrongAnswerRow), false);
+});
+
+test('extractExplicitTimestamp extracts valid timestamp and returns null when missing', async () => {
+  const { extractExplicitTimestamp } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  // Stub with querySelector that handles span[data-timestamp]
+  const rowWithDataTs = {
+    querySelector: (sel) => {
+      if (sel.includes('data-timestamp')) {
+        return { dataset: { timestamp: '1727717445' }, getAttribute: () => '1727717445' };
+      }
+      return null;
+    },
+  };
+  const extracted = extractExplicitTimestamp(rowWithDataTs);
+  assert.ok(extracted, 'Should extract explicit timestamp');
+  assert.equal(new Date(extracted).getTime(), 1727717445 * 1000);
+
+  const rowWithoutTs = {
+    querySelector: () => null,
+  };
+  assert.equal(extractExplicitTimestamp(rowWithoutTs), null, 'Should return null when timestamp elements are absent');
+});
+
+test('submission intent helpers record, check, and clear session state', async () => {
+  const {
+    recordSubmissionIntent,
+    hasRecentSubmissionIntent,
+    clearSubmissionIntent,
+  } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const mockStore = new Map();
+  const storage = {
+    getItem: (k) => mockStore.get(k) ?? null,
+    setItem: (k, v) => mockStore.set(k, v),
+    removeItem: (k) => mockStore.delete(k),
+  };
+
+  const now = 1728374400000;
+  assert.equal(hasRecentSubmissionIntent(storage, 20 * 60 * 1000, now), false);
+
+  recordSubmissionIntent(storage, now - 60000); // 1 minute ago
+  assert.equal(hasRecentSubmissionIntent(storage, 20 * 60 * 1000, now), true);
+
+  // Intent older than 20 minutes should expire
+  assert.equal(hasRecentSubmissionIntent(storage, 20 * 60 * 1000, now + 25 * 60 * 1000), false);
+
+  clearSubmissionIntent(storage);
+  assert.equal(hasRecentSubmissionIntent(storage, 20 * 60 * 1000, now), false);
+});
+
+test('shouldQueueCodeforcesRow rejects historical submissions with old timestamps', async () => {
+  const { shouldQueueCodeforcesRow } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const now = 1728374400000;
+  const oldDate = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString(); // 2 days old
+
+  const result = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '123456',
+    explicitTimestamp: oldDate,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: true,
+    isHistoryOrProfilePage: true,
+    now,
+  });
+
+  assert.equal(result.shouldQueue, false);
+  assert.match(result.reason, /Historical submission/i);
+});
+
+test('shouldQueueCodeforcesRow queues new submissions with recent timestamps (page refresh)', async () => {
+  const { shouldQueueCodeforcesRow } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const now = 1728374400000;
+  const recentDate = new Date(now - 90 * 1000).toISOString(); // 90 seconds old
+
+  const result = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '274503821',
+    explicitTimestamp: recentDate,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: true,
+    now,
+  });
+
+  assert.equal(result.shouldQueue, true);
+  assert.match(result.reason, /recency window/i);
+});
+
+test('shouldQueueCodeforcesRow queues submissions transitioning from pending to Accepted (delayed verdicts)', async () => {
+  const { shouldQueueCodeforcesRow } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const now = 1728374400000;
+  // Even if judging took 40 minutes (exceeding recency cutoff) or timestamp is missing
+  const delayedDate = new Date(now - 40 * 60 * 1000).toISOString();
+
+  const result = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '274503822',
+    explicitTimestamp: delayedDate,
+    wasObservedPending: true,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: false,
+    now,
+  });
+
+  assert.equal(result.shouldQueue, true);
+  assert.match(result.reason, /Observed transition from pending/i);
+});
+
+test('shouldQueueCodeforcesRow handles missing timestamps safely', async () => {
+  const { shouldQueueCodeforcesRow } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const now = 1728374400000;
+
+  // Case A: Missing timestamp on old archive row -> rejected
+  const oldArchiveResult = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '999999',
+    explicitTimestamp: null,
+    submittedAt: null,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: true,
+    isHistoryOrProfilePage: true,
+    now,
+  });
+  assert.equal(oldArchiveResult.shouldQueue, false);
+  assert.match(oldArchiveResult.reason, /Historical submission/i);
+
+  // Case B: Missing timestamp on new submission with active in-session submit intent -> queued
+  const newIntentResult = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '1000001',
+    explicitTimestamp: null,
+    submittedAt: null,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: true,
+    isInitialBaseline: true,
+    now,
+  });
+  assert.equal(newIntentResult.shouldQueue, true);
+  assert.match(newIntentResult.reason, /Recent submission intent confirmed/i);
+
+  // Case C: Missing timestamp on non-Accepted row -> rejected
+  const nonAcceptedResult = shouldQueueCodeforcesRow({
+    isAccepted: false,
+    submissionId: '1000002',
+    explicitTimestamp: null,
+    wasObservedPending: true,
+    hasRecentSubmitIntent: true,
+    now,
+  });
+  assert.equal(nonAcceptedResult.shouldQueue, false);
+});
+
+test('shouldQueueCodeforcesRow ensures dynamic insertion alone cannot authorize syncing an old Accepted submission', async () => {
+  const { shouldQueueCodeforcesRow } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const now = 1728374400000;
+  const oldDate = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString(); // 7 days old
+
+  // Case 1: AJAX loaded historical row with old timestamp and isInitialBaseline: false -> rejected
+  const ajaxOldResult = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '270000100',
+    explicitTimestamp: oldDate,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: false, // dynamically inserted via AJAX
+    now,
+  });
+  assert.equal(ajaxOldResult.shouldQueue, false, 'Dynamic insertion must not bypass old timestamp');
+  assert.match(ajaxOldResult.reason, /Historical submission/i);
+
+  // Case 2: AJAX loaded row with missing timestamp and isInitialBaseline: false, but NO submit intent -> rejected
+  const ajaxMissingDateResult = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '270000101',
+    explicitTimestamp: null,
+    submittedAt: null,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: false, // dynamically inserted via AJAX
+    now,
+  });
+  assert.equal(ajaxMissingDateResult.shouldQueue, false, 'Dynamic insertion alone without intent must not authorize missing timestamp');
+  assert.match(ajaxMissingDateResult.reason, /Historical submission/i);
+});
+
+// ── Historical 5 cases regression tests ─────────────────────────────────────
+
+test('extractExplicitTimestamp supports span.format-date, title attributes, and plain-text cells', async () => {
+  const { extractExplicitTimestamp, parseExplicitCodeforcesDate } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  // Case 1: span.format-date as used on /submissions/<handle>
+  const rowFormatDate = {
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('format-date')) {
+        return [{ getAttribute: () => null, textContent: 'Oct/01/2026' }];
+      }
+      return [];
+    },
+  };
+  const ts1 = extractExplicitTimestamp(rowFormatDate);
+  assert.ok(ts1, 'Should extract from span.format-date');
+  assert.ok(ts1.startsWith('2026-'), `Expected 2026 date, got ${ts1}`);
+
+  // Case 2: span with title attribute containing full datetime
+  const rowWithTitle = {
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('format-time') || sel.includes('format-date')) {
+        return [{ getAttribute: (attr) => attr === 'title' ? '01.10.2026 14:30:00' : null, textContent: 'Oct/01/2026' }];
+      }
+      return [];
+    },
+  };
+  const ts2 = extractExplicitTimestamp(rowWithTitle);
+  assert.ok(ts2, 'Should extract from title attribute');
+  assert.ok(ts2.startsWith('2026-10-01'), `Expected 2026-10-01, got ${ts2}`);
+
+  // Case 3: Plain-text second cell (cells[1]) without span
+  const rowPlainText = {
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel === 'td') {
+        return [
+          { getAttribute: () => null, textContent: '389923455' },
+          { getAttribute: () => null, textContent: 'Oct/01/2026' },
+          { getAttribute: () => null, textContent: 'tourist' },
+        ];
+      }
+      return [];
+    },
+  };
+  const ts3 = extractExplicitTimestamp(rowPlainText);
+  assert.ok(ts3, 'Should extract from plain-text cells[1]');
+  assert.ok(ts3.startsWith('2026-'), `Expected 2026 date, got ${ts3}`);
+});
+
+test('shouldQueueCodeforcesRow rejects the 5 older Codeforces solutions and never uses Date.now() fallback to authorize syncing', async () => {
+  const { shouldQueueCodeforcesRow } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const now = new Date('2026-10-08T09:25:00.000Z').getTime();
+  const historicalSubmissions = [
+    { id: '389923455', title: 'Odd Grasshopper', contest: '1607B', date: '2026-10-01T12:00:00.000Z' },
+    { id: '389929585', title: "New Year's Number", contest: '1475B', date: '2026-10-01T12:05:00.000Z' },
+    { id: '389994192', title: 'Moo Language School', contest: '2259A', date: '2026-10-01T14:30:00.000Z' },
+    { id: '390158641', title: 'Yet Another Tetris Problem', contest: '1324A', date: '2026-10-01T18:00:00.000Z' },
+    { id: '391033378', title: 'Multiply by 2, divide by 6', contest: '1374B', date: '2026-10-02T10:00:00.000Z' },
+  ];
+
+  for (const item of historicalSubmissions) {
+    // 1. With genuine historical DOM timestamp: must be rejected because age > 20 minutes
+    const resWithDate = shouldQueueCodeforcesRow({
+      isAccepted: true,
+      submissionId: item.id,
+      explicitTimestamp: item.date,
+      submittedAt: item.date,
+      wasObservedPending: false,
+      hasRecentSubmitIntent: false,
+      isInitialBaseline: false,
+      now,
+    });
+    assert.equal(resWithDate.shouldQueue, false, `${item.title} (${item.id}) with historical date must not be queued`);
+    assert.match(resWithDate.reason, /Historical submission.*exceeds recency window/i);
+
+    // 2. Fallback vulnerability check: even if submittedAt contains a fresh synthetic Date.now() ISO string,
+    // missing explicitTimestamp MUST NOT allow syncing without in-session intent or pending transition.
+    const syntheticNowIso = new Date(now).toISOString();
+    const resFallback = shouldQueueCodeforcesRow({
+      isAccepted: true,
+      submissionId: item.id,
+      explicitTimestamp: null, // genuine DOM timestamp missing
+      submittedAt: syntheticNowIso, // synthetic fallback generated by rowDataFromElement
+      wasObservedPending: false,
+      hasRecentSubmitIntent: false,
+      isInitialBaseline: false,
+      now,
+    });
+    assert.equal(
+      resFallback.shouldQueue,
+      false,
+      `${item.title} (${item.id}) must NEVER be authorized by synthetic Date.now() submittedAt fallback`
+    );
+    assert.match(resFallback.reason, /Historical submission.*missing timestamp/i);
+  }
+});
+
+test('shouldQueueCodeforcesRow correctly queues the genuine resubmission of Did Not Go to Print', async () => {
+  const { shouldQueueCodeforcesRow } = await importTypeScript('src/content/codeforces-adapter.ts');
+
+  const now = new Date('2026-10-08T09:20:25.000Z').getTime();
+
+  // Case A: Fresh timestamp from live submission (e.g. 3 seconds old)
+  const freshSub = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '393691327', // Did Not Go to Print
+    explicitTimestamp: new Date(now - 3000).toISOString(),
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    now,
+  });
+  assert.equal(freshSub.shouldQueue, true);
+  assert.match(freshSub.reason, /recency window/i);
+
+  // Case B: Timestamp missing in DOM but verified in-session submit intent
+  const intentSub = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '393691327',
+    explicitTimestamp: null,
+    submittedAt: new Date(now).toISOString(),
+    wasObservedPending: false,
+    hasRecentSubmitIntent: true,
+    now,
+  });
+  assert.equal(intentSub.shouldQueue, true);
+  assert.match(intentSub.reason, /Recent submission intent confirmed/i);
+
+  // Case C: Transitioned from pending/judging to Accepted during the session
+  const pendingSub = shouldQueueCodeforcesRow({
+    isAccepted: true,
+    submissionId: '393691327',
+    explicitTimestamp: null,
+    wasObservedPending: true,
+    hasRecentSubmitIntent: false,
+    now,
+  });
+  assert.equal(pendingSub.shouldQueue, true);
+  assert.match(pendingSub.reason, /Observed transition from pending/i);
+});
+

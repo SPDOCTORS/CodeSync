@@ -36,6 +36,39 @@ export function isAcceptedRow(row: Element): boolean {
   return false;
 }
 
+/** Non-terminal, in-progress verdicts rendered while judging on Codeforces. */
+const PENDING_VERDICTS = new Set([
+  'in queue',
+  'running',
+  'testing',
+  'judging',
+  'compilation',
+  'compiling',
+  'waiting',
+  'submitted',
+]);
+
+/** Returns true when verdict text indicates in-flight judging on Codeforces. */
+export function isPendingVerdict(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const text = raw.trim().toLowerCase();
+  if (PENDING_VERDICTS.has(text)) return true;
+  if (/^(?:running|testing)\s+on\s+test\s+\d+/i.test(text)) return true;
+  if (/queue|compil|wait|judg/i.test(text)) return true;
+  return false;
+}
+
+/** Returns true when a Codeforces submission row displays an in-progress or queued verdict. */
+export function isPendingRow(row: Element): boolean {
+  if (row.querySelector('.verdict-waiting, .verdict-testing, .status-waiting')) return true;
+  const verdictCell = row.querySelector<HTMLElement>('.status-verdict-cell, td.status-small');
+  if (verdictCell) {
+    const text = (verdictCell.textContent ?? '').trim();
+    if (isPendingVerdict(text)) return true;
+  }
+  return false;
+}
+
 /**
  * Scans a Codeforces submissions table element and returns all Accepted
  * submission IDs in document order (newest-first as rendered by Codeforces).
@@ -81,6 +114,15 @@ export function isSubmissionsPage(pathname: string): boolean {
   );
 }
 
+/**
+ * Returns true when the page represents a long-term historical archive or user profile,
+ * as opposed to an active contest/problem submissions view.
+ */
+export function isHistoryOrProfilePage(pathname: string): boolean {
+  const clean = pathname.split('?')[0].split('#')[0];
+  return /\/submissions\//.test(clean) || /\/profile\//.test(clean);
+}
+
 // ── Phase 3: source extraction and row metadata ───────────────────────────────
 
 /** All submission metadata extractable from a Codeforces table row. */
@@ -95,6 +137,8 @@ export interface CodeforcesRowData {
   problemUrl: string;
   language: string;
   submittedAt: string; // ISO 8601
+  /** Parsed ISO timestamp if an explicit date element exists, or null if missing/unparseable. */
+  explicitTimestamp?: string | null;
 }
 
 /** Decodes HTML character entities produced by Codeforces source code blocks. */
@@ -316,31 +360,126 @@ function extractLanguage(row: Element): string {
 
 
 /**
+ * Parses a Codeforces display timestamp into an ISO 8601 string, or null if unparseable/missing.
+ */
+export function parseExplicitCodeforcesDate(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/\d/.test(trimmed)) return null;
+
+  // 1. Pure numeric unix timestamp (seconds or ms)
+  if (/^\d{10,13}$/.test(trimmed)) {
+    const n = Number(trimmed);
+    const ms = trimmed.length === 10 ? n * 1000 : n;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+
+  // 2. Dot-separated dates: "01.10.2026 12:30:45" or "01.10.2026" (Codeforces DD.MM.YYYY)
+  const dotMatch = trimmed.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (dotMatch) {
+    const day = parseInt(dotMatch[1], 10);
+    const month = parseInt(dotMatch[2], 10);
+    const year = parseInt(dotMatch[3], 10);
+    const hour = dotMatch[4] ? parseInt(dotMatch[4], 10) : 0;
+    const min = dotMatch[5] ? parseInt(dotMatch[5], 10) : 0;
+    const sec = dotMatch[6] ? parseInt(dotMatch[6], 10) : 0;
+    const pad = (n: number) => n.toString().padStart(2, '0');
+    const d = new Date(`${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(min)}:${pad(sec)}Z`);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+
+  // 3. Standard Codeforces formats: "Sep/30/2024 17:30:45", "Oct/01/2026", "Oct/5/2026 12:50:43"
+  try {
+    const normalised = trimmed.replace(/\//g, ' ');
+    const d = new Date(normalised);
+    if (!Number.isNaN(d.getTime())) {
+      const year = d.getUTCFullYear();
+      if (year >= 2000 && year <= 2100) return d.toISOString();
+    }
+  } catch { /* fall through */ }
+
+  return null;
+}
+
+/**
  * Parses a Codeforces display timestamp (e.g. "Sep/30/2024 17:30:45")
  * into an ISO 8601 string. Falls back to current time on parse failure.
  */
 export function parseCodeforcesDate(raw: string): string {
-  try {
-    // "Sep/30/2024 17:30:45" → "Sep 30 2024 17:30:45" (Date-parseable)
-    const normalised = raw.trim().replace(/\//g, ' ');
-    const d = new Date(normalised);
-    if (!Number.isNaN(d.getTime())) return d.toISOString();
-  } catch { /* fall through */ }
-  return new Date().toISOString();
+  return parseExplicitCodeforcesDate(raw) ?? new Date().toISOString();
 }
 
-/** Extracts a submission timestamp from a row, returning ISO 8601. */
-function extractTimestamp(row: Element): string {
-  // Prefer a Unix timestamp stored in data-timestamp attribute
+/**
+ * Extracts an explicit submission timestamp from a row, returning null if missing or unparseable.
+ * Supports:
+ *   1. Timestamp data attributes: span[data-timestamp], td[data-timestamp]
+ *   2. Formatted date/time elements: span.format-time, span.format-date, span.format-time-and-date (title and textContent)
+ *   3. Plain-text date cells: cell index 1 ("When") and date-matching cells
+ */
+export function extractExplicitTimestamp(row: Element): string | null {
+  // 1. Direct timestamp attributes: span[data-timestamp], td[data-timestamp]
   const stamped = row.querySelector<HTMLElement>('span[data-timestamp], td[data-timestamp]');
-  if (stamped?.dataset['timestamp']) {
-    const ts = Number(stamped.dataset['timestamp']);
-    if (!Number.isNaN(ts) && ts > 0) return new Date(ts * 1000).toISOString();
+  const rawTs = stamped?.dataset?.['timestamp'] ?? stamped?.getAttribute?.('data-timestamp');
+  if (rawTs) {
+    const parsed = parseExplicitCodeforcesDate(rawTs);
+    if (parsed) return parsed;
   }
-  // Fall back to span.format-time text content (Codeforces i18n element)
-  const fmt = row.querySelector<HTMLElement>('span.format-time');
-  if (fmt?.textContent) return parseCodeforcesDate(fmt.textContent);
-  return new Date().toISOString();
+
+  // 2. Elements with format classes: span.format-time, span.format-date, span.format-time-and-date
+  const fmtElements = Array.from(row.querySelectorAll?.<HTMLElement>(
+    'span.format-time, span.format-date, span.format-time-and-date, .format-time, .format-date'
+  ) ?? []);
+  for (const el of fmtElements) {
+    const title = el.getAttribute?.('title')?.trim();
+    if (title) {
+      const parsed = parseExplicitCodeforcesDate(title);
+      if (parsed) return parsed;
+    }
+    const text = el.textContent?.trim();
+    if (text) {
+      const parsed = parseExplicitCodeforcesDate(text);
+      if (parsed) return parsed;
+    }
+  }
+
+  // 3. Plain-text date cells:
+  // In Codeforces standard layout, cell index 1 ("When") is the submission timestamp column.
+  const cells = Array.from(row.querySelectorAll?.('td') ?? []);
+  if (cells.length > 1) {
+    const whenCell = cells[1];
+    const title = whenCell.getAttribute?.('title')?.trim();
+    if (title) {
+      const parsed = parseExplicitCodeforcesDate(title);
+      if (parsed) return parsed;
+    }
+    const text = (whenCell as HTMLElement).textContent?.trim();
+    if (text) {
+      const parsed = parseExplicitCodeforcesDate(text);
+      if (parsed) return parsed;
+    }
+  }
+
+  // 4. Scan all cells for date patterns if column ordering differed
+  for (const cell of cells) {
+    const title = cell.getAttribute?.('title')?.trim();
+    if (title) {
+      const parsed = parseExplicitCodeforcesDate(title);
+      if (parsed) return parsed;
+    }
+    const text = (cell as HTMLElement).textContent?.trim();
+    if (text && /[A-Za-z]{3}[\/\s]\d{1,2}[\/\s]\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4}/.test(text)) {
+      const parsed = parseExplicitCodeforcesDate(text);
+      if (parsed) return parsed;
+    }
+  }
+
+  return null;
+}
+
+/** Extracts a submission timestamp from a row, returning ISO 8601. Falls back to current time. */
+export function extractTimestamp(row: Element): string {
+  return extractExplicitTimestamp(row) ?? new Date().toISOString();
 }
 
 /**
@@ -390,10 +529,108 @@ export function rowDataFromElement(row: Element, origin: string): CodeforcesRowD
   const rawTitle    = (probLink?.textContent ?? '').trim();
   const problemTitle = rawTitle.replace(/^(?:\d+[A-Z0-9]*|[A-Z]\d*)(\s*[.\u2013]\s*|\s+-\s+)/i, '').trim() || rawTitle || `Submission ${submissionId}`;
 
-  const language    = extractLanguage(row);
-  const submittedAt = extractTimestamp(row);
+  const language         = extractLanguage(row);
+  const explicitTimestamp = extractExplicitTimestamp(row);
+  const submittedAt      = explicitTimestamp ?? extractTimestamp(row);
 
-  return { submissionId, submissionUrl, contestId, problemId, problemTitle, problemUrl: probUrl, language, submittedAt };
+  return { submissionId, submissionUrl, contestId, problemId, problemTitle, problemUrl: probUrl, language, submittedAt, explicitTimestamp };
+}
+
+// ── In-session Intent and Historical Queue Guards ─────────────────────────────
+
+export const CODEFORCES_MAX_AGE_MS = 20 * 60 * 1000; // 20 minutes recency window
+export const CODEFORCES_SUBMIT_INTENT_KEY = 'codesync_cf_submit_intent';
+
+/** Records user submission intent in session storage when a submission form is triggered. */
+export function recordSubmissionIntent(
+  store: Storage | { setItem: (k: string, v: string) => void } | null = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+  now = Date.now()
+): void {
+  try {
+    store?.setItem(CODEFORCES_SUBMIT_INTENT_KEY, JSON.stringify({ at: now }));
+  } catch {}
+}
+
+/** Checks whether a user submission occurred in this session within the recency window. */
+export function hasRecentSubmissionIntent(
+  store: Storage | { getItem: (k: string) => string | null } | null = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+  maxAgeMs = CODEFORCES_MAX_AGE_MS,
+  now = Date.now()
+): boolean {
+  try {
+    const raw = store?.getItem(CODEFORCES_SUBMIT_INTENT_KEY);
+    if (!raw) return false;
+    const data = JSON.parse(raw);
+    return typeof data?.at === 'number' && now - data.at >= -60_000 && now - data.at <= maxAgeMs;
+  } catch {
+    return false;
+  }
+}
+
+/** Clears submission intent after the newly submitted row has been identified and queued. */
+export function clearSubmissionIntent(
+  store: Storage | { removeItem: (k: string) => void } | null = typeof sessionStorage !== 'undefined' ? sessionStorage : null
+): void {
+  try {
+    store?.removeItem(CODEFORCES_SUBMIT_INTENT_KEY);
+  } catch {}
+}
+
+export interface CodeforcesQueueDecisionParams {
+  isAccepted: boolean;
+  submissionId: string;
+  submittedAt?: string | null;
+  explicitTimestamp?: string | null;
+  wasObservedPending?: boolean;
+  hasRecentSubmitIntent?: boolean;
+  isInitialBaseline?: boolean;
+  isHistoryOrProfilePage?: boolean;
+  now?: number;
+  maxAgeMs?: number;
+}
+
+/**
+ * Determines whether an Accepted Codeforces submission row should be queued.
+ * Distinguishes newly Accepted solutions from historical archive rows:
+ *   1. Observed in-session transition from pending/judging to Accepted -> queue (handles delayed verdicts).
+ *   2. Explicit timestamp within recency window -> queue (handles page refresh and quick judges).
+ *   3. Missing timestamp with active in-session submit intent -> queue (handles broken dates).
+ *   4. Historical / pre-existing rows without recent intent or timestamp -> ignore (prevents bulk archive queueing).
+ */
+export function shouldQueueCodeforcesRow(params: CodeforcesQueueDecisionParams): {
+  shouldQueue: boolean;
+  reason: string;
+} {
+  if (!params.isAccepted) {
+    return { shouldQueue: false, reason: 'Not accepted' };
+  }
+
+  // Live in-session verdict transition (pending -> accepted)
+  if (params.wasObservedPending) {
+    return { shouldQueue: true, reason: 'Observed transition from pending to Accepted' };
+  }
+
+  // 2. When genuine DOM explicit timestamp is available, apply the recency window.
+  // NEVER use synthetic Date.now() or unverified fallback timestamps to authorize queueing!
+  const ts = params.explicitTimestamp;
+  if (ts) {
+    const now = params.now ?? Date.now();
+    const age = now - new Date(ts).getTime();
+    const maxAge = params.maxAgeMs ?? CODEFORCES_MAX_AGE_MS;
+    if (age >= -60_000 && age <= maxAge) {
+      return { shouldQueue: true, reason: 'Submitted recently within recency window' };
+    }
+    return { shouldQueue: false, reason: 'Historical submission (timestamp exceeds recency window)' };
+  }
+
+  // 3. When timestamp is missing or unparseable:
+  // Note: Dynamic insertion alone (e.g. AJAX pagination or lazy table loading) must NOT authorize syncing.
+  // Only authorize if the user actively submitted in this session (submit intent confirmed).
+  if (params.hasRecentSubmitIntent) {
+    return { shouldQueue: true, reason: 'Recent submission intent confirmed for un-timestamped row' };
+  }
+
+  return { shouldQueue: false, reason: 'Historical submission (missing timestamp without recent submit intent)' };
 }
 
 /**

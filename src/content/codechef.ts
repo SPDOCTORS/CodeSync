@@ -4,19 +4,33 @@
 // Do not scrape credentials or submit code to any external endpoint here.
 
 import {
+  clearCodeChefSubmitIntent,
+  extractExplicitTimestamp,
   extractLoggedInUsername,
   fetchSubmissionSource,
+  hasRecentCodeChefSubmitIntent,
   isAcceptedRow,
+  isPendingRow,
   isProfilePage,
   parseSubmissionRow,
   profileUsernameFromPath,
+  recordCodeChefSubmitIntent,
+  shouldQueueCodeChefRow,
   submissionFromRowData,
+  submissionIdFromRow,
 } from './codechef-adapter';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
 /** Submission IDs processed (or in-flight) in this page session. Prevents duplicate fetches. */
 const observed = new Set<string>();
+
+/** Submission IDs observed in pending state in this page session. */
+const pendingIds = new Set<string>();
+
+/** Baseline submission IDs present on the initial scan of the page. */
+let initialScanDone = false;
+const initialBaselineIds = new Set<string>();
 
 /**
  * Full pipeline for a single accepted submission row:
@@ -83,12 +97,66 @@ function scanPage(): void {
     '#rankContentDiv table.dataTable tbody tr, .recent-activity table.dataTable tbody tr, #rankContentDiv table tbody tr, table.dataTable tbody tr'
   );
 
+  const rowList = Array.from(rows);
+
+  // On first scan of the page session, record existing IDs into baseline
+  if (!initialScanDone) {
+    for (const r of rowList) {
+      const id = submissionIdFromRow(r);
+      if (id) initialBaselineIds.add(id);
+    }
+  }
+
   const seen = new Set<Element>();
-  for (const row of Array.from(rows)) {
+  for (const row of rowList) {
     if (seen.has(row)) continue;
     seen.add(row);
+
+    const subId = submissionIdFromRow(row);
+
+    // Track live in-session pending rows (delayed verdicts or active judging)
+    if (subId && isPendingRow(row)) {
+      pendingIds.add(subId);
+      continue;
+    }
+
     if (!isAcceptedRow(row)) continue;
+
+    const data = parseSubmissionRow(row, window.location.origin);
+    if (!data || !data.isAccepted) continue;
+
+    if (observed.has(data.submissionId)) continue;
+
+    const wasObservedPending = pendingIds.has(data.submissionId);
+    const hasRecentIntent = hasRecentCodeChefSubmitIntent();
+    const isInitial = !initialScanDone || initialBaselineIds.has(data.submissionId);
+
+    const decision = shouldQueueCodeChefRow({
+      isAccepted: true,
+      submissionId: data.submissionId,
+      submittedAt: data.submittedAt,
+      explicitTimestamp: data.explicitTimestamp ?? extractExplicitTimestamp(row),
+      wasObservedPending,
+      hasRecentSubmitIntent: hasRecentIntent,
+      isInitialBaseline: isInitial,
+    });
+
+    if (!decision.shouldQueue) {
+      // Mark historical rows as observed to prevent duplicate inspections
+      observed.add(data.submissionId);
+      continue;
+    }
+
+    // If queued via submit intent with missing timestamp, consume intent
+    if (hasRecentIntent && !(data.explicitTimestamp ?? extractExplicitTimestamp(row))) {
+      clearCodeChefSubmitIntent();
+    }
+
     void processRow(row);
+  }
+
+  if (!initialScanDone) {
+    initialScanDone = true;
   }
 }
 
@@ -110,18 +178,39 @@ new MutationObserver(scheduleScan).observe(document.documentElement, {
   subtree: true,
 });
 
+// Capture submission intent when forms are submitted or submit buttons are clicked on CodeChef
+document.addEventListener('submit', () => {
+  recordCodeChefSubmitIntent();
+}, true);
+document.addEventListener('click', (e) => {
+  const target = e.target as HTMLElement | null;
+  const btn = target?.closest('button, input[type="submit"], a');
+  if (btn) {
+    const text = (btn.textContent || (btn as HTMLInputElement).value || '').trim().toLowerCase();
+    if (text.includes('submit') || btn.id?.toLowerCase().includes('submit')) {
+      recordCodeChefSubmitIntent();
+    }
+  }
+}, true);
+
 // Handle SPA-style navigation.
 for (const method of ['pushState', 'replaceState'] as const) {
   const original = history[method];
   history[method] = function (...args) {
     const result = original.apply(this, args);
     observed.clear(); // new page — reset session deduplication
+    pendingIds.clear();
+    initialScanDone = false;
+    initialBaselineIds.clear();
     scheduleScan();
     return result;
   };
 }
 window.addEventListener('popstate', () => {
   observed.clear();
+  pendingIds.clear();
+  initialScanDone = false;
+  initialBaselineIds.clear();
   scheduleScan();
 });
 

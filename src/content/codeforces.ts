@@ -3,13 +3,21 @@
 // Do not scrape credentials or submit code to any external endpoint here.
 
 import {
+  clearSubmissionIntent,
   extractCsrfToken,
+  extractExplicitTimestamp,
   fetchSubmissionSource,
+  hasRecentSubmissionIntent,
   isAcceptedRow,
+  isHistoryOrProfilePage,
+  isPendingRow,
   isSubmissionsPage,
+  recordSubmissionIntent,
   rowDataFromElement,
+  shouldQueueCodeforcesRow,
   sourceCodeFromHtml,
   submissionFromRowData,
+  submissionIdFromRow,
 } from './codeforces-adapter';
 import { getProblemRating } from '../lib/codeforces-rating';
 
@@ -17,6 +25,13 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 
 /** Submission IDs processed (or in-flight) in this page session. Prevents duplicate fetches. */
 const observed = new Set<string>();
+
+/** Submission IDs observed in a pending/judging state in this page session. */
+const pendingIds = new Set<string>();
+
+/** Baseline submission IDs present on the initial scan of the page. */
+let initialScanDone = false;
+const initialBaselineIds = new Set<string>();
 
 /**
  * Fetches the source code for a submission.
@@ -88,6 +103,20 @@ function scanPage(): void {
     '.status-frame-datatable, table.submissions-table, #pageContent table'
   );
 
+  const currentPath = window.location.pathname;
+  const isHistoryOrProfile = isHistoryOrProfilePage(currentPath);
+
+  // On first scan of the page session, record existing IDs into baseline
+  if (!initialScanDone) {
+    for (const table of Array.from(tables)) {
+      const rows = Array.from(table.querySelectorAll('tr'));
+      for (const r of rows) {
+        const id = submissionIdFromRow(r);
+        if (id) initialBaselineIds.add(id);
+      }
+    }
+  }
+
   for (const table of Array.from(tables)) {
     // Collect rows from both modern (data-attribute) and older (tbody) layouts.
     const modern = Array.from(table.querySelectorAll<HTMLElement>('tr[data-submission-id], tr.highlighted'));
@@ -99,9 +128,54 @@ function scanPage(): void {
     for (const row of rows) {
       if (seen.has(row)) continue;
       seen.add(row);
+
+      const subId = submissionIdFromRow(row);
+
+      // Track live in-session pending rows (delayed verdicts or active judging)
+      if (subId && isPendingRow(row)) {
+        pendingIds.add(subId);
+        continue;
+      }
+
       if (!isAcceptedRow(row)) continue;
+
+      const data = rowDataFromElement(row, window.location.origin);
+      if (!data) continue;
+
+      if (observed.has(data.submissionId)) continue;
+
+      const wasObservedPending = pendingIds.has(data.submissionId);
+      const hasRecentIntent = hasRecentSubmissionIntent();
+      const isInitial = !initialScanDone || initialBaselineIds.has(data.submissionId);
+
+      const decision = shouldQueueCodeforcesRow({
+        isAccepted: true,
+        submissionId: data.submissionId,
+        submittedAt: data.submittedAt,
+        explicitTimestamp: data.explicitTimestamp ?? extractExplicitTimestamp(row),
+        wasObservedPending,
+        hasRecentSubmitIntent: hasRecentIntent,
+        isInitialBaseline: isInitial,
+        isHistoryOrProfilePage: isHistoryOrProfile,
+      });
+
+      if (!decision.shouldQueue) {
+        // Mark historical or non-matching rows as observed to prevent duplicate inspections
+        observed.add(data.submissionId);
+        continue;
+      }
+
+      // If queued via submit intent with missing timestamp, consume intent
+      if (hasRecentIntent && !(data.explicitTimestamp ?? extractExplicitTimestamp(row))) {
+        clearSubmissionIntent();
+      }
+
       void processRow(row);
     }
+  }
+
+  if (!initialScanDone) {
+    initialScanDone = true;
   }
 }
 
@@ -123,18 +197,29 @@ new MutationObserver(scheduleScan).observe(document.documentElement, {
   subtree: true,
 });
 
+// Capture submission intent when forms are submitted on Codeforces
+document.addEventListener('submit', () => {
+  recordSubmissionIntent();
+}, true);
+
 // Handle SPA-style navigation.
 for (const method of ['pushState', 'replaceState'] as const) {
   const original = history[method];
   history[method] = function (...args) {
     const result = original.apply(this, args);
     observed.clear(); // new page — reset session deduplication
+    pendingIds.clear();
+    initialScanDone = false;
+    initialBaselineIds.clear();
     scheduleScan();
     return result;
   };
 }
 window.addEventListener('popstate', () => {
   observed.clear();
+  pendingIds.clear();
+  initialScanDone = false;
+  initialBaselineIds.clear();
   scheduleScan();
 });
 

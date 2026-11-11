@@ -730,4 +730,283 @@ test('submissionFromRowData defaults contest to Practice when contestId is Pract
   assert.equal(sub.platform, 'codechef');
 });
 
+// ── Historical-capture guards regression tests ───────────────────────────────
+
+test('isPendingVerdict detects in-flight judging statuses on CodeChef', async () => {
+  const { isPendingVerdict } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  assert.equal(isPendingVerdict('Running'), true);
+  assert.equal(isPendingVerdict('Compiling'), true);
+  assert.equal(isPendingVerdict('Queued'), true);
+  assert.equal(isPendingVerdict('Judging'), true);
+  assert.equal(isPendingVerdict('Waiting'), true);
+  assert.equal(isPendingVerdict('Evaluating'), true);
+
+  assert.equal(isPendingVerdict('Accepted'), false);
+  assert.equal(isPendingVerdict('Correct Answer'), false);
+  assert.equal(isPendingVerdict('Wrong Answer'), false);
+  assert.equal(isPendingVerdict(null), false);
+  assert.equal(isPendingVerdict(''), false);
+});
+
+test('isPendingRow detects in-progress rows via class and result cell text', async () => {
+  const { isPendingRow } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  // Stub with pending class
+  const pendingRow1 = {
+    querySelector: (sel) => sel.includes('.pending') ? {} : null,
+    querySelectorAll: () => [],
+  };
+  assert.equal(isPendingRow(pendingRow1), true);
+
+  // Stub with 3rd cell text 'Running'
+  const pendingRow2 = {
+    querySelector: () => null,
+    querySelectorAll: () => [
+      { getAttribute: () => null, textContent: '08:42 PM' },
+      { getAttribute: () => null, textContent: 'FLOW001' },
+      { getAttribute: () => 'Running', textContent: 'Running' },
+    ],
+  };
+  assert.equal(isPendingRow(pendingRow2), true);
+
+  // Stub with accepted cell
+  const acceptedRow = {
+    querySelector: () => null,
+    querySelectorAll: () => [
+      { getAttribute: () => null, textContent: '08:42 PM' },
+      { getAttribute: () => null, textContent: 'FLOW001' },
+      { getAttribute: () => '100 pts', textContent: '100 pts' },
+    ],
+  };
+  assert.equal(isPendingRow(acceptedRow), false);
+});
+
+test('extractExplicitTimestamp extracts valid ISO string and returns null when missing', async () => {
+  const { extractExplicitTimestamp } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const rowWithTooltip = {
+    querySelector: (sel) => {
+      if (sel === '.tooltiptext') return { textContent: '08:42 PM 16/09/26' };
+      return null;
+    },
+  };
+  const extracted = extractExplicitTimestamp(rowWithTooltip);
+  assert.equal(extracted, '2026-09-16T15:12:00.000Z');
+
+  const rowWithoutDate = {
+    querySelector: () => null,
+  };
+  assert.equal(extractExplicitTimestamp(rowWithoutDate), null);
+});
+
+test('CodeChef submit intent helpers track, verify, and clear intent state', async () => {
+  const {
+    recordCodeChefSubmitIntent,
+    hasRecentCodeChefSubmitIntent,
+    clearCodeChefSubmitIntent,
+  } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const mockStore = new Map();
+  const storage = {
+    getItem: (k) => mockStore.get(k) ?? null,
+    setItem: (k, v) => mockStore.set(k, v),
+    removeItem: (k) => mockStore.delete(k),
+  };
+
+  const now = 1728374400000;
+  assert.equal(hasRecentCodeChefSubmitIntent(storage, 20 * 60 * 1000, now), false);
+
+  recordCodeChefSubmitIntent(storage, now - 30000); // 30s ago
+  assert.equal(hasRecentCodeChefSubmitIntent(storage, 20 * 60 * 1000, now), true);
+
+  // Exceeding window
+  assert.equal(hasRecentCodeChefSubmitIntent(storage, 20 * 60 * 1000, now + 30 * 60 * 1000), false);
+
+  clearCodeChefSubmitIntent(storage);
+  assert.equal(hasRecentCodeChefSubmitIntent(storage, 20 * 60 * 1000, now), false);
+});
+
+test('shouldQueueCodeChefRow rejects historical Recent Activity rows with old timestamps', async () => {
+  const { shouldQueueCodeChefRow } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const now = 1728374400000;
+  const oldDate = new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString(); // 3 days old
+
+  const result = shouldQueueCodeChefRow({
+    isAccepted: true,
+    submissionId: '1358040100',
+    explicitTimestamp: oldDate,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: true,
+    now,
+  });
+
+  assert.equal(result.shouldQueue, false);
+  assert.match(result.reason, /Historical submission/i);
+});
+
+test('shouldQueueCodeChefRow queues fresh submissions with recent timestamps (profile check after solve)', async () => {
+  const { shouldQueueCodeChefRow } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const now = 1728374400000;
+  const recentDate = new Date(now - 60 * 1000).toISOString(); // 60 seconds old
+
+  const result = shouldQueueCodeChefRow({
+    isAccepted: true,
+    submissionId: '1358040109',
+    explicitTimestamp: recentDate,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: true,
+    now,
+  });
+
+  assert.equal(result.shouldQueue, true);
+  assert.match(result.reason, /recency window/i);
+});
+
+test('shouldQueueCodeChefRow queues delayed verdicts when observed pending in-session', async () => {
+  const { shouldQueueCodeChefRow } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const now = 1728374400000;
+  const delayedDate = new Date(now - 35 * 60 * 1000).toISOString(); // 35 minutes old
+
+  const result = shouldQueueCodeChefRow({
+    isAccepted: true,
+    submissionId: '1358040110',
+    explicitTimestamp: delayedDate,
+    wasObservedPending: true,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: false,
+    now,
+  });
+
+  assert.equal(result.shouldQueue, true);
+  assert.match(result.reason, /Observed transition from pending/i);
+});
+
+test('shouldQueueCodeChefRow handles missing timestamps safely', async () => {
+  const { shouldQueueCodeChefRow } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const now = 1728374400000;
+
+  // Case A: Missing timestamp on old profile activity row -> rejected
+  const oldResult = shouldQueueCodeChefRow({
+    isAccepted: true,
+    submissionId: '1200000',
+    explicitTimestamp: null,
+    submittedAt: null,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: true,
+    now,
+  });
+  assert.equal(oldResult.shouldQueue, false);
+  assert.match(oldResult.reason, /Historical submission/i);
+
+  // Case B: Missing timestamp on newly submitted problem with session intent -> queued
+  const newResult = shouldQueueCodeChefRow({
+    isAccepted: true,
+    submissionId: '1200001',
+    explicitTimestamp: null,
+    submittedAt: null,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: true,
+    isInitialBaseline: true,
+    now,
+  });
+  assert.equal(newResult.shouldQueue, true);
+  assert.match(newResult.reason, /Recent submission intent confirmed/i);
+
+  // Case C: Non-accepted row with missing timestamp -> rejected
+  const notAcResult = shouldQueueCodeChefRow({
+    isAccepted: false,
+    submissionId: '1200002',
+    explicitTimestamp: null,
+    wasObservedPending: true,
+    hasRecentSubmitIntent: true,
+    now,
+  });
+  assert.equal(notAcResult.shouldQueue, false);
+});
+
+test('shouldQueueCodeChefRow ensures dynamic insertion alone cannot authorize syncing an old Accepted submission', async () => {
+  const { shouldQueueCodeChefRow } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const now = 1728374400000;
+  const oldDate = new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString(); // 5 days old
+
+  // Case 1: AJAX loaded historical row with old timestamp and isInitialBaseline: false -> rejected
+  const ajaxOldResult = shouldQueueCodeChefRow({
+    isAccepted: true,
+    submissionId: '1350000100',
+    explicitTimestamp: oldDate,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: false, // dynamically inserted via AJAX
+    now,
+  });
+  assert.equal(ajaxOldResult.shouldQueue, false, 'Dynamic insertion must not bypass old timestamp');
+  assert.match(ajaxOldResult.reason, /Historical submission/i);
+
+  // Case 2: AJAX loaded row with missing timestamp and isInitialBaseline: false, but NO submit intent -> rejected
+  const ajaxMissingDateResult = shouldQueueCodeChefRow({
+    isAccepted: true,
+    submissionId: '1350000101',
+    explicitTimestamp: null,
+    submittedAt: null,
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: false, // dynamically inserted via AJAX
+    now,
+  });
+  assert.equal(ajaxMissingDateResult.shouldQueue, false, 'Dynamic insertion alone without intent must not authorize missing timestamp');
+  assert.match(ajaxMissingDateResult.reason, /Historical submission/i);
+});
+
+test('shouldQueueCodeChefRow never uses Date.now() submittedAt fallback to authorize syncing historical submissions', async () => {
+  const { shouldQueueCodeChefRow } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const now = new Date('2026-10-08T09:25:00.000Z').getTime();
+  const syntheticNowIso = new Date(now).toISOString();
+
+  // Historical row whose DOM timestamp was missing or unparseable, but submittedAt was set to synthetic Date.now()
+  const resFallback = shouldQueueCodeChefRow({
+    isAccepted: true,
+    submissionId: '1358040109',
+    explicitTimestamp: null, // missing genuine DOM timestamp
+    submittedAt: syntheticNowIso, // synthetic fallback from parseSubmissionRow
+    wasObservedPending: false,
+    hasRecentSubmitIntent: false,
+    isInitialBaseline: false,
+    now,
+  });
+
+  assert.equal(
+    resFallback.shouldQueue,
+    false,
+    'Historical CodeChef submission must NEVER be authorized by synthetic Date.now() submittedAt fallback'
+  );
+  assert.match(resFallback.reason, /Historical submission.*missing timestamp/i);
+});
+
+test('extractExplicitTimestamp parses plain-text date in first cell on CodeChef', async () => {
+  const { extractExplicitTimestamp } = await importTypeScript('src/content/codechef-adapter.ts');
+
+  const row = {
+    querySelector: (sel) => {
+      if (sel === '.tooltiptext') return null;
+      if (sel === 'td') return { getAttribute: () => null, textContent: '08:42 PM 16/09/26' };
+      return null;
+    },
+  };
+
+  const ts = extractExplicitTimestamp(row);
+  assert.equal(ts, '2026-09-16T15:12:00.000Z');
+});
+
+
+
 

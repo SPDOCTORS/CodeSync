@@ -18,6 +18,8 @@ export interface CodeChefRowData {
   language: string;
   submittedAt: string;
   isAccepted: boolean;
+  /** Parsed ISO timestamp if an explicit date element exists, or null if missing/unparseable. */
+  explicitTimestamp?: string | null;
 }
 
 export interface CodeChefLanguageMetadata {
@@ -97,6 +99,25 @@ export function isAcceptedRow(row: Element): boolean {
     if (isAcceptedVerdict(text)) return true;
   }
 
+  return false;
+}
+
+/** Returns true when verdict text or status indicates in-flight judging on CodeChef. */
+export function isPendingVerdict(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const text = raw.trim().toLowerCase();
+  return /queue|compil|run|judg|wait|evaluat/i.test(text);
+}
+
+/** Returns true when a CodeChef Recent Activity row indicates an in-progress or queued submission. */
+export function isPendingRow(row: Element): boolean {
+  if (row.querySelector('.pending, .waiting, img[src*="loader"], img[src*="running"]')) return true;
+  const cells = Array.from(row.querySelectorAll('td'));
+  if (cells.length >= 3) {
+    const resultCell = cells[2];
+    const text = (resultCell.getAttribute('title') || resultCell.textContent || '').trim();
+    if (isPendingVerdict(text)) return true;
+  }
   return false;
 }
 
@@ -252,8 +273,11 @@ export function extractLanguage(row: Element, normalize = true): string {
  * @param raw - The date string from the tooltip or title attribute.
  * @returns ISO 8601 UTC timestamp string.
  */
-export function parseCodeChefDate(raw: string): string {
-  if (!raw) return new Date().toISOString();
+/**
+ * Parses CodeChef Recent Activity timestamp into an ISO 8601 UTC string, or null if missing/unparseable.
+ */
+export function parseExplicitCodeChefDate(raw: string | null | undefined): string | null {
+  if (!raw) return null;
 
   // Pattern: "08:42 PM 16/09/26" or "8:42 AM 16/09/2026"
   const match = raw.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)\s+(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/i);
@@ -291,25 +315,42 @@ export function parseCodeChefDate(raw: string): string {
     // ignore
   }
 
-  return new Date().toISOString();
+  return null;
 }
 
-/** Extracts submission timestamp from a CodeChef table row. */
-export function extractTimestamp(row: Element): string {
+export function parseCodeChefDate(raw: string): string {
+  return parseExplicitCodeChefDate(raw) ?? new Date().toISOString();
+}
+
+/** Extracts an explicit submission timestamp from a row, returning null if missing or unparseable. */
+export function extractExplicitTimestamp(row: Element): string | null {
   // Check tooltip element first: <span class="tooltiptext">08:42 PM 16/09/26</span>
   const tooltip = row.querySelector('.tooltiptext');
   if (tooltip?.textContent?.trim()) {
-    return parseCodeChefDate(tooltip.textContent.trim());
+    const parsed = parseExplicitCodeChefDate(tooltip.textContent.trim());
+    if (parsed) return parsed;
   }
 
   // Check first cell title attribute: <td title="08:42 PM 16/09/26">
   const firstCell = row.querySelector('td');
   const title = firstCell?.getAttribute('title');
   if (title?.trim()) {
-    return parseCodeChefDate(title.trim());
+    const parsed = parseExplicitCodeChefDate(title.trim());
+    if (parsed) return parsed;
   }
 
-  return new Date().toISOString();
+  // Check first cell textContent for plain text date:
+  if (firstCell?.textContent?.trim()) {
+    const parsed = parseExplicitCodeChefDate(firstCell.textContent.trim());
+    if (parsed) return parsed;
+  }
+
+  return null;
+}
+
+/** Extracts submission timestamp from a CodeChef table row. Falls back to current time. */
+export function extractTimestamp(row: Element): string {
+  return extractExplicitTimestamp(row) ?? new Date().toISOString();
 }
 
 /**
@@ -384,7 +425,8 @@ export function parseSubmissionRow(row: Element, origin = 'https://www.codechef.
   const submissionUrl = `${origin}/viewsolution/${submissionId}`;
 
   const language = extractLanguage(row);
-  const submittedAt = extractTimestamp(row);
+  const explicitTimestamp = extractExplicitTimestamp(row);
+  const submittedAt = explicitTimestamp ?? extractTimestamp(row);
   const isAccepted = isAcceptedRow(row);
 
   return {
@@ -397,6 +439,7 @@ export function parseSubmissionRow(row: Element, origin = 'https://www.codechef.
     language,
     submittedAt,
     isAccepted,
+    explicitTimestamp,
   };
 }
 
@@ -535,6 +578,102 @@ export function isLoggedInUserProfile(pathname: string, root?: Document | Elemen
     return loggedIn.toLowerCase() === profileUser.toLowerCase();
   }
   return false;
+}
+
+// ── In-session Intent and Historical Queue Guards ─────────────────────────────
+
+export const CODECHEF_MAX_AGE_MS = 20 * 60 * 1000; // 20 minutes recency window
+export const CODECHEF_SUBMIT_INTENT_KEY = 'codesync_cc_submit_intent';
+
+/** Records user submission intent in session storage when a submission action is triggered. */
+export function recordCodeChefSubmitIntent(
+  store: Storage | { setItem: (k: string, v: string) => void } | null = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+  now = Date.now()
+): void {
+  try {
+    store?.setItem(CODECHEF_SUBMIT_INTENT_KEY, JSON.stringify({ at: now }));
+  } catch {}
+}
+
+/** Checks whether a user submission occurred in this session within the recency window. */
+export function hasRecentCodeChefSubmitIntent(
+  store: Storage | { getItem: (k: string) => string | null } | null = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+  maxAgeMs = CODECHEF_MAX_AGE_MS,
+  now = Date.now()
+): boolean {
+  try {
+    const raw = store?.getItem(CODECHEF_SUBMIT_INTENT_KEY);
+    if (!raw) return false;
+    const data = JSON.parse(raw);
+    return typeof data?.at === 'number' && now - data.at >= -60_000 && now - data.at <= maxAgeMs;
+  } catch {
+    return false;
+  }
+}
+
+/** Clears submission intent after the newly submitted row has been identified and queued. */
+export function clearCodeChefSubmitIntent(
+  store: Storage | { removeItem: (k: string) => void } | null = typeof sessionStorage !== 'undefined' ? sessionStorage : null
+): void {
+  try {
+    store?.removeItem(CODECHEF_SUBMIT_INTENT_KEY);
+  } catch {}
+}
+
+export interface CodeChefQueueDecisionParams {
+  isAccepted: boolean;
+  submissionId: string;
+  submittedAt?: string | null;
+  explicitTimestamp?: string | null;
+  wasObservedPending?: boolean;
+  hasRecentSubmitIntent?: boolean;
+  isInitialBaseline?: boolean;
+  now?: number;
+  maxAgeMs?: number;
+}
+
+/**
+ * Determines whether an Accepted CodeChef Recent Activity row should be queued.
+ * Distinguishes newly Accepted solutions from historical profile activity:
+ *   1. Observed in-session transition from pending to Accepted -> queue (handles delayed verdicts).
+ *   2. Explicit timestamp within recency window -> queue (handles profile navigation/refresh after solve).
+ *   3. Missing timestamp with active in-session submit intent -> queue (handles broken dates).
+ *   4. Historical / pre-existing rows without recent intent or timestamp -> ignore (prevents bulk profile queueing).
+ */
+export function shouldQueueCodeChefRow(params: CodeChefQueueDecisionParams): {
+  shouldQueue: boolean;
+  reason: string;
+} {
+  if (!params.isAccepted) {
+    return { shouldQueue: false, reason: 'Not accepted' };
+  }
+
+  // Live in-session verdict transition (pending -> accepted)
+  if (params.wasObservedPending) {
+    return { shouldQueue: true, reason: 'Observed transition from pending to Accepted' };
+  }
+
+  // 2. When genuine DOM explicit timestamp is available, apply the recency window.
+  // NEVER use synthetic Date.now() or unverified fallback timestamps to authorize queueing!
+  const ts = params.explicitTimestamp;
+  if (ts) {
+    const now = params.now ?? Date.now();
+    const age = now - new Date(ts).getTime();
+    const maxAge = params.maxAgeMs ?? CODECHEF_MAX_AGE_MS;
+    if (age >= -60_000 && age <= maxAge) {
+      return { shouldQueue: true, reason: 'Submitted recently within recency window' };
+    }
+    return { shouldQueue: false, reason: 'Historical submission (timestamp exceeds recency window)' };
+  }
+
+  // When timestamp is missing or unparseable:
+  // Note: Dynamic insertion alone (e.g. AJAX-loaded Recent Activity table) must NOT authorize syncing.
+  // Only authorize if the user actively submitted in this session (submit intent confirmed).
+  if (params.hasRecentSubmitIntent) {
+    return { shouldQueue: true, reason: 'Recent submission intent confirmed for un-timestamped row' };
+  }
+
+  return { shouldQueue: false, reason: 'Historical submission (missing timestamp without recent submit intent)' };
 }
 
 
