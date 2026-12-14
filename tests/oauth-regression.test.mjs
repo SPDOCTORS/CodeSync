@@ -49,9 +49,11 @@ test('permission request remains in the settings user gesture and service worker
   assert.match(options, /await chrome\.permissions\.request\(\{ origins: \[`\$\{next\.authorizationServer\}\/\*`\] \}\)/);
   assert.doesNotMatch(background, /chrome\.permissions\.request/);
   assert.match(background, /await chrome\.permissions\.contains/);
-  assert.match(manifest, /"https:\/\/code-sync-rho-brown\.vercel\.app\/\*"/);
-  assert.doesNotMatch(manifest, /"http:\/\/localhost:8787\/\*"/);
-  assert.doesNotMatch(manifest, /"https:\/\/\*\/\*"/);
+  const permissions = JSON.parse(manifest);
+  assert.ok(permissions.host_permissions.includes('https://code-sync-rho-brown.vercel.app/*'));
+  assert.ok(permissions.optional_host_permissions.includes('http://localhost:8787/*'));
+  assert.ok(permissions.optional_host_permissions.includes('https://*/*'));
+  assert.ok(!permissions.host_permissions.includes('https://*/*'));
 });
 
 test('default settings provide the production authorization server URL and preserve localhost code support', async () => {

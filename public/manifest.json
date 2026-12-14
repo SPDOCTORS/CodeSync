@@ -9,6 +9,10 @@
     "https://www.leetcode.com/*",
     "https://code-sync-rho-brown.vercel.app/*"
   ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost:8787/*"
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_title": "CommitFlow",

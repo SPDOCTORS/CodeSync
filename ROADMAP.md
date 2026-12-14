@@ -1,18 +1,12 @@
-# CommitFlow Repair Roadmap
+# CodeSync roadmap
 
-## Goal
+## Restore the existing deployment
 
-Produce and verify one real LeetCode Accepted-submission commit in the existing `SPDOCTORS/Competitive-Programming` repository, without clearing existing extension data or recreating the repository.
+1. In the existing Vercel project, verify `REDIS_URL` is the active Redis TCP/TLS connection string (`redis://` or `rediss://`), not an HTTP REST endpoint, and verify `PUBLIC_BASE_URL`. Keep all credentials in Vercel environment variables.
+2. Deploy the current tested source to that same Vercel project. Confirm `/healthz` returns 503 rather than a platform-level 500 for invalid/unreachable Redis, then correct the configuration until it returns 200. Confirm OAuth start redirects to `github.com`.
+3. Reload the unpacked extension from `dist/` without removing it or clearing storage. Sign in, enter `SPDOCTORS/Competitive-Programming`, and choose **Use this repository**. Do not create another repository.
+4. Inspect the preserved queue and retry an existing failed submission where appropriate. Verify one `commit-confirmed` diagnostic and the corresponding file and commit in the existing GitHub repository.
 
-## Smallest repair plan (approval required before implementation)
+## After the first verified commit
 
-1. Add a supported backend start command and a secret-safe startup/readiness procedure. It must use the current OAuth client secret from the process environment, not source files or output.
-2. Change the settings sign-in sequence so it saves a normalized backend URL without verifying an already-selected repository before OAuth. After authentication, verify and persist the existing repository, then resume the existing queue.
-3. Add narrow regression coverage for the reordered authentication/repository-selection flow and the startup command or documented readiness check.
-4. Rebuild, reload the unpacked extension without clearing storage, start the backend with the current environment values, sign in, and explicitly select/verify `SPDOCTORS/Competitive-Programming`.
-5. Inspect existing queue diagnostics, retry only existing failed submissions if applicable, or submit one new Accepted LeetCode solution. Verify the backend reports the successful contents API write and confirm one new `LeetCode/.../<submission-id>.*` file and commit in GitHub.
-
-## Non-goals
-
-- No repository recreation, storage reset, queue deletion, secret exposure, or new platform support.
-- No claim that historical import or unit tests prove a real GitHub commit.
+Review remaining adapter behavior using real Accepted submissions, prioritize proven defects, and deploy small tested fixes. Keep new platform and feature work separate until the end-to-end path is verified.

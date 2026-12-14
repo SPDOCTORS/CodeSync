@@ -33,10 +33,34 @@ const configuredUrl = resolveBaseUrl(process.env.PUBLIC_BASE_URL);
 const isLocalDevelopment = configuredUrl.protocol === 'http:' && configuredUrl.hostname === 'localhost' && configuredUrl.port === '8787';
 if (configuredUrl.protocol !== 'https:' && !isLocalDevelopment) throw new Error('[PUBLIC_BASE_URL configuration error] Must use HTTPS, except http://localhost:8787 for local development.');
 const baseUrl = configuredUrl.origin;
-export const sessionStore = createSessionStore({
-  redisUrl: process.env.REDIS_URL,
-  sessionTtlSeconds: Number(process.env.SESSION_TTL_SECONDS ?? ONE_YEAR_SECONDS),
-});
+const unavailableSessionStore = () => {
+  const unavailable = async () => { throw new Error('Session store unavailable.'); };
+  return {
+    ensureConnected: unavailable,
+    setTransaction: unavailable,
+    getTransaction: unavailable,
+    deleteTransaction: unavailable,
+    setHandoff: unavailable,
+    getHandoff: unavailable,
+    deleteHandoff: unavailable,
+    setSession: unavailable,
+    getSession: unavailable,
+    deleteSession: unavailable,
+  };
+};
+
+export const sessionStore = (() => {
+  try {
+    return createSessionStore({
+      redisUrl: process.env.REDIS_URL,
+      sessionTtlSeconds: Number(process.env.SESSION_TTL_SECONDS ?? ONE_YEAR_SECONDS),
+    });
+  } catch {
+    // Keep the serverless module alive so /healthz can report the configuration failure.
+    // OAuth and GitHub routes still fail closed and never fall back to process memory.
+    return unavailableSessionStore();
+  }
+})();
 const token = () => randomBytes(32).toString('base64url');
 const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json', 'access-control-allow-origin': '*', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
 const body = req => new Promise((resolve, reject) => { let raw=''; req.on('data', chunk => raw += chunk); req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch { reject(new Error('Invalid JSON')); } }); req.on('error', reject); });
@@ -90,7 +114,15 @@ export function createRequestHandler({ baseUrl: base = baseUrl, store = sessionS
     }
     const tokenMatch = req.headers.authorization?.match(/^Bearer (.+)$/);
     try {
-      if (req.method === 'GET' && url.pathname === '/healthz') return json(res, 200, { ok: true });
+      if (req.method === 'GET' && url.pathname === '/healthz') {
+        try {
+          await store.ensureConnected();
+          if (typeof store.client?.ping === 'function') await store.client.ping();
+          return json(res, 200, { ok: true });
+        } catch {
+          return json(res, 503, { ok: false, error: 'Session store unavailable.' });
+        }
+      }
       if (req.method === 'GET' && url.pathname === '/v1/oauth/github/start') {
         const redirectUri = url.searchParams.get('redirect_uri'); const clientState = url.searchParams.get('state');
         if (!redirectUri?.match(/^https:\/\/[a-z0-9]+\.chromiumapp\.org\/github$/i) || !clientState) return json(res, 400, { error: 'Invalid extension redirect.' });

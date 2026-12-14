@@ -112,7 +112,7 @@ If you prefer to host your own backend:
    - `PUBLIC_BASE_URL`: Base URL of your backend (e.g. `https://commitflow.example.com` or `http://localhost:8787`).
    - `GITHUB_CLIENT_ID`: Your GitHub OAuth App Client ID.
    - `GITHUB_CLIENT_SECRET`: Your GitHub OAuth App Client Secret.
-   - `REDIS_URL` *(Optional)*: Redis connection string (e.g. Upstash Redis) for persistent session caching. Defaults to memory storage when omitted.
+   - `REDIS_URL`: Redis connection string for persistent OAuth transactions and sessions. Required for Vercel or other multi-instance deployments; optional only for single-process local development, which uses memory storage when omitted.
    - `PORT` *(Optional)*: Server port (defaults to `8787`).
 3. **Run Locally**:
    ```bash
@@ -126,6 +126,7 @@ If you prefer to host your own backend:
    ```bash
    npm run server:check
    ```
+   The readiness endpoint returns HTTP 503 if the configured session store cannot be reached.
 5. In the extension **Settings**, enter your backend URL under **Authorization server** and save.
 
 ---

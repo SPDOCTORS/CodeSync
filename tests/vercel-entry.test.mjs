@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vercelHandler from '../api/index.js';
@@ -184,6 +185,39 @@ test('createSessionStore fails closed when REDIS_URL is malformed with safe diag
       return true;
     }
   );
+});
+
+test('serverless entry stays alive and reports 503 when REDIS_URL is malformed', () => {
+  const secretFragment = 'private-password-fragment';
+  const script = `
+    import handler from './api/index.js';
+    let statusCode;
+    let responseBody = '';
+    await handler(
+      { method: 'GET', url: '/healthz', headers: {} },
+      { writeHead(status) { statusCode = status; }, end(data) { responseBody = data; } },
+    );
+    process.stdout.write(JSON.stringify({ statusCode, responseBody }));
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: new URL('..', import.meta.url),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PUBLIC_BASE_URL: 'https://codesync.example.com',
+      REDIS_URL: `redis://default:${secretFragment}#broken@host:6379`,
+    },
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!result.stdout.includes(secretFragment));
+  assert.ok(!result.stderr.includes(secretFragment));
+  const response = JSON.parse(result.stdout);
+  assert.equal(response.statusCode, 503);
+  assert.deepEqual(JSON.parse(response.responseBody), {
+    ok: false,
+    error: 'Session store unavailable.',
+  });
 });
 
 test('createSessionStore configures lazyConnect, Upstash TLS upgrade, and serverless options', async () => {

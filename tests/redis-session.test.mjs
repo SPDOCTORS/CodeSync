@@ -231,6 +231,21 @@ test('HTTP handler: health check succeeds without authentication', async () => {
   assert.deepEqual(JSON.parse(body), { ok: true });
 });
 
+test('HTTP handler: health check reports a failed session store without exposing its error', async () => {
+  const handler = createRequestHandler({
+    baseUrl: 'http://localhost:8787',
+    store: { ensureConnected: async () => { throw new Error('private connection detail'); } },
+  });
+  let statusCode;
+  let body;
+  await handler({ method: 'GET', url: '/healthz', headers: {} }, {
+    writeHead(status) { statusCode = status; },
+    end(data) { body = data; },
+  });
+  assert.equal(statusCode, 503);
+  assert.deepEqual(JSON.parse(body), { ok: false, error: 'Session store unavailable.' });
+});
+
 test('HTTP handler: /v1/github/session rejects missing, invalid, or expired tokens with 401', async () => {
   const store = new RedisSessionStore(new MemoryRedisClient());
   const mockFetch = async (url) => {
