@@ -2,8 +2,8 @@
 
 ## Restore the existing deployment
 
-1. In the existing Vercel project, verify `REDIS_URL` is the active Redis TCP/TLS connection string (`redis://` or `rediss://`), not an HTTP REST endpoint, and verify `PUBLIC_BASE_URL`. Keep all credentials in Vercel environment variables.
-2. Deploy the current tested source to that same Vercel project. Confirm `/healthz` returns 503 rather than a platform-level 500 for invalid/unreachable Redis, then correct the configuration until it returns 200. Confirm OAuth start redirects to `github.com`.
+1. Correct the existing Vercel `REDIS_URL` with the active Redis TCP/TLS connection string (`redis://` or `rediss://`), not an HTTP REST endpoint. Keep credentials only in Vercel environment variables. Redeploy and confirm `/healthz` changes from the current safe 503 to 200.
+2. Confirm OAuth start redirects to `github.com`, complete sign-in, and verify the opaque extension session survives a backend instance restart.
 3. Reload the unpacked extension from `dist/` without removing it or clearing storage. Sign in, enter `SPDOCTORS/Competitive-Programming`, and choose **Use this repository**. Do not create another repository.
 4. Inspect the preserved queue and retry an existing failed submission where appropriate. Verify one `commit-confirmed` diagnostic and the corresponding file and commit in the existing GitHub repository.
 
