@@ -26,7 +26,7 @@ test('vercelHandler serves /healthz directly', async () => {
 
   await vercelHandler(req, res);
   assert.equal(statusCode, 200);
-  assert.deepEqual(JSON.parse(responseBody), { ok: true });
+  assert.deepEqual(JSON.parse(responseBody), { ok: true, store: 'memory' });
 });
 
 test('vercelHandler recovers target path from x-matched-path when rewritten by Vercel', async () => {
@@ -47,7 +47,7 @@ test('vercelHandler recovers target path from x-matched-path when rewritten by V
 
   await vercelHandler(req, res);
   assert.equal(statusCode, 200);
-  assert.deepEqual(JSON.parse(responseBody), { ok: true });
+  assert.deepEqual(JSON.parse(responseBody), { ok: true, store: 'memory' });
   assert.equal(req.url, '/healthz');
 });
 
@@ -115,7 +115,7 @@ test('vercelHandler handles Vercel edge request headers (x-forwarded-proto and x
 
   await vercelHandler(req, res);
   assert.equal(statusCode, 200);
-  assert.deepEqual(JSON.parse(responseBody), { ok: true });
+  assert.deepEqual(JSON.parse(responseBody), { ok: true, store: 'memory' });
 });
 
 test('vercelHandler safely sanitizes double-slash or missing-slash URLs without throwing Invalid URL', async () => {
@@ -137,7 +137,7 @@ test('vercelHandler safely sanitizes double-slash or missing-slash URLs without 
 
   await vercelHandler(req, res);
   assert.equal(statusCode, 200);
-  assert.deepEqual(JSON.parse(responseBody), { ok: true });
+  assert.deepEqual(JSON.parse(responseBody), { ok: true, store: 'memory' });
 
   // Test missing leading slash
   statusCode = null;
@@ -149,7 +149,7 @@ test('vercelHandler safely sanitizes double-slash or missing-slash URLs without 
   };
   await vercelHandler(reqNoSlash, res);
   assert.equal(statusCode, 200);
-  assert.deepEqual(JSON.parse(responseBody), { ok: true });
+  assert.deepEqual(JSON.parse(responseBody), { ok: true, store: 'memory' });
 });
 
 test('vercelHandler handles x-matched-path with embedded query without duplicating query params', async () => {
@@ -216,8 +216,46 @@ test('serverless entry stays alive and reports 503 when REDIS_URL is malformed',
   assert.equal(response.statusCode, 503);
   assert.deepEqual(JSON.parse(response.responseBody), {
     ok: false,
+    store: 'unavailable',
     error: 'Session store unavailable.',
   });
+});
+
+test('Vercel runtime disables in-memory fallback when REDIS_URL is missing and fails closed', () => {
+  const script = `
+    import handler from './api/index.js';
+    const invoke = async (url) => {
+      let statusCode;
+      let responseBody = '';
+      await handler(
+        { method: 'GET', url, headers: {} },
+        { writeHead(status) { statusCode = status; }, end(data) { responseBody = data; } },
+      );
+      return { statusCode, body: JSON.parse(responseBody) };
+    };
+    const health = await invoke('/healthz');
+    const oauthStart = await invoke('/v1/oauth/github/start?redirect_uri=' + encodeURIComponent('https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/github') + '&state=test');
+    process.stdout.write(JSON.stringify({ health, oauthStart }));
+  `;
+  const env = { ...process.env, VERCEL: '1', VERCEL_ENV: 'production', PUBLIC_BASE_URL: 'https://codesync.example.com' };
+  delete env.REDIS_URL;
+
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: new URL('..', import.meta.url),
+    encoding: 'utf8',
+    env,
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const { health, oauthStart } = JSON.parse(result.stdout);
+  assert.equal(health.statusCode, 503);
+  assert.deepEqual(health.body, {
+    ok: false,
+    store: 'unavailable',
+    error: 'Session store unavailable.',
+  });
+  assert.equal(oauthStart.statusCode, 502);
+  assert.deepEqual(oauthStart.body, { error: 'Session store unavailable.' });
 });
 
 test('createSessionStore configures lazyConnect, Upstash TLS upgrade, and serverless options', async () => {

@@ -200,6 +200,42 @@ test('createSessionStore supports default memory fallback when REDIS_URL is not 
   const store = createSessionStore({ fallbackToMemory: true });
   assert.ok(store instanceof RedisSessionStore);
   assert.equal(store.isInMemory, true);
+  assert.equal(store.storeMode, 'memory');
+});
+
+test('createSessionStore preserves local fallback outside Vercel but requires REDIS_URL on Vercel', () => {
+  const prevVercel = process.env.VERCEL;
+  const prevVercelEnv = process.env.VERCEL_ENV;
+  const prevRedisUrl = process.env.REDIS_URL;
+
+  try {
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    delete process.env.REDIS_URL;
+
+    const localStore = createSessionStore();
+    assert.equal(localStore.isInMemory, true);
+    assert.equal(localStore.storeMode, 'memory');
+
+    process.env.VERCEL = '1';
+    assert.throws(
+      () => createSessionStore(),
+      err => err.message.includes('[REDIS_URL configuration error]')
+    );
+
+    process.env.REDIS_URL = '   ';
+    assert.throws(
+      () => createSessionStore(),
+      err => err.message.includes('[REDIS_URL configuration error]')
+    );
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevVercelEnv === undefined) delete process.env.VERCEL_ENV;
+    else process.env.VERCEL_ENV = prevVercelEnv;
+    if (prevRedisUrl === undefined) delete process.env.REDIS_URL;
+    else process.env.REDIS_URL = prevRedisUrl;
+  }
 });
 
 test('HTTP handler: health check succeeds without authentication', async () => {
@@ -228,7 +264,55 @@ test('HTTP handler: health check succeeds without authentication', async () => {
 
   await handler(req, res);
   assert.equal(statusCode, 200);
-  assert.deepEqual(JSON.parse(body), { ok: true });
+  assert.deepEqual(JSON.parse(body), { ok: true, store: 'memory' });
+});
+
+test('HTTP handler: health check reports redis store mode and verifies PING', async () => {
+  let pingCalls = 0;
+  const mockRedisClient = {
+    status: 'ready',
+    async connect() {},
+    async ping() {
+      pingCalls += 1;
+      return 'PONG';
+    },
+  };
+  const store = new RedisSessionStore(mockRedisClient);
+  const handler = createRequestHandler({ baseUrl: 'http://localhost:8787', store });
+
+  let statusCode = null;
+  let body = '';
+  await handler({ method: 'GET', url: '/healthz', headers: {} }, {
+    writeHead(status) { statusCode = status; },
+    end(data) { body = data; },
+  });
+
+  assert.equal(pingCalls, 1);
+  assert.equal(statusCode, 200);
+  assert.deepEqual(JSON.parse(body), { ok: true, store: 'redis' });
+});
+
+test('HTTP handler: health check returns 503 without leaking errors when Redis PING fails', async () => {
+  const mockRedisClient = {
+    status: 'ready',
+    async connect() {},
+    async ping() {
+      throw new Error('NOAUTH rediss://default:secret-password@host:6379');
+    },
+  };
+  const store = new RedisSessionStore(mockRedisClient);
+  const handler = createRequestHandler({ baseUrl: 'http://localhost:8787', store });
+
+  let statusCode = null;
+  let body = '';
+  await handler({ method: 'GET', url: '/healthz', headers: {} }, {
+    writeHead(status) { statusCode = status; },
+    end(data) { body = data; },
+  });
+
+  assert.equal(statusCode, 503);
+  assert.ok(!body.includes('secret-password'));
+  assert.deepEqual(JSON.parse(body), { ok: false, store: 'redis', error: 'Session store unavailable.' });
 });
 
 test('HTTP handler: health check reports a failed session store without exposing its error', async () => {
@@ -243,7 +327,7 @@ test('HTTP handler: health check reports a failed session store without exposing
     end(data) { body = data; },
   });
   assert.equal(statusCode, 503);
-  assert.deepEqual(JSON.parse(body), { ok: false, error: 'Session store unavailable.' });
+  assert.deepEqual(JSON.parse(body), { ok: false, store: 'redis', error: 'Session store unavailable.' });
 });
 
 test('HTTP handler: /v1/github/session rejects missing, invalid, or expired tokens with 401', async () => {

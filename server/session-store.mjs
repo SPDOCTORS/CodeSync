@@ -87,8 +87,12 @@ export class RedisSessionStore {
     this.sessionTtlSeconds = options.sessionTtlSeconds ?? Number(process.env.SESSION_TTL_SECONDS ?? ONE_YEAR_SECONDS);
     this.txTtlSeconds = options.txTtlSeconds ?? 600; // 10 minutes
     this.handoffTtlSeconds = options.handoffTtlSeconds ?? 120; // 2 minutes
-    this.isInMemory = Boolean(options.isInMemory);
+    this.isInMemory = options.isInMemory !== undefined ? Boolean(options.isInMemory) : client instanceof MemoryRedisClient;
     this.connectingPromise = null;
+  }
+
+  get storeMode() {
+    return this.isInMemory ? 'memory' : 'redis';
   }
 
   sessionKey(token) {
@@ -302,12 +306,17 @@ export class RedisSessionStore {
   }
 }
 
+export function isVercelRuntime(env = process.env) {
+  return Boolean(env?.VERCEL || env?.VERCEL_ENV);
+}
+
 /**
  * Creates a session store instance.
  *
  * If options.client is provided, uses it directly.
  * If REDIS_URL is provided, creates an ioredis client connected to that URL.
- * Otherwise, falls back to MemoryRedisClient if fallbackToMemory is not false.
+ * On Vercel, REDIS_URL is required and in-memory fallback is disabled so instances fail closed.
+ * Outside Vercel, falls back to MemoryRedisClient for local development when fallbackToMemory is not false.
  */
 export function createSessionStore(options = {}) {
   if (options.client) {
@@ -315,10 +324,10 @@ export function createSessionStore(options = {}) {
   }
 
   const rawRedisUrl = options.redisUrl ?? process.env.REDIS_URL;
-  if (rawRedisUrl) {
-    let redisUrl = typeof rawRedisUrl === 'string' ? rawRedisUrl.trim().replace(/^["']|["']$/g, '') : rawRedisUrl;
+  let redisUrl = typeof rawRedisUrl === 'string' ? rawRedisUrl.trim().replace(/^["']|["']$/g, '') : '';
+  if (redisUrl) {
     // Upstash requires TLS (rediss://). Upgrade unencrypted redis:// for Upstash hosts.
-    if (typeof redisUrl === 'string' && redisUrl.includes('upstash.io') && redisUrl.startsWith('redis://')) {
+    if (redisUrl.includes('upstash.io') && redisUrl.startsWith('redis://')) {
       redisUrl = 'rediss://' + redisUrl.slice('redis://'.length);
     }
     try {
@@ -342,14 +351,27 @@ export function createSessionStore(options = {}) {
     }
   }
 
-  if (options.fallbackToMemory !== false) {
+  const onVercel = isVercelRuntime();
+  const allowMemoryFallback = options.fallbackToMemory === true || (!onVercel && options.fallbackToMemory !== false);
+  const requireRedis = Boolean(options.requireRedis || (onVercel && options.fallbackToMemory !== true));
+
+  if (requireRedis) {
+    const message = 'REDIS_URL is required when in-memory fallback is disabled.';
+    console.error('[REDIS_URL configuration error]', message);
+    throw new Error(`[REDIS_URL configuration error] ${message}`);
+  }
+
+  if (allowMemoryFallback) {
     return new RedisSessionStore(new MemoryRedisClient(), { ...options, isInMemory: true });
   }
 
-  try {
-    const client = new Redis('redis://127.0.0.1:6379', options.redisOptions);
-    return new RedisSessionStore(client, { ...options, isInMemory: false });
-  } catch {
-    return new RedisSessionStore(new MemoryRedisClient(), { ...options, isInMemory: true });
-  }
+  const client = new Redis('redis://127.0.0.1:6379', {
+    lazyConnect: true,
+    connectTimeout: 5000,
+    maxRetriesPerRequest: 3,
+    retryStrategy: times => (times > 3 ? null : Math.min(times * 100, 3000)),
+    enableOfflineQueue: false,
+    ...options.redisOptions,
+  });
+  return new RedisSessionStore(client, { ...options, isInMemory: false });
 }

@@ -1,7 +1,7 @@
 // Deploy this service over HTTPS. http://localhost:8787 is the sole local-development exception.
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { createSessionStore, ONE_YEAR_SECONDS } from './session-store.mjs';
+import { createSessionStore, isVercelRuntime, ONE_YEAR_SECONDS } from './session-store.mjs';
 
 const required = ['PUBLIC_BASE_URL', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'];
 const isDirectRun = Boolean(process.argv[1] && /server[/\\]index\.mjs$/.test(process.argv[1]));
@@ -36,6 +36,8 @@ const baseUrl = configuredUrl.origin;
 const unavailableSessionStore = () => {
   const unavailable = async () => { throw new Error('Session store unavailable.'); };
   return {
+    isUnavailable: true,
+    storeMode: 'unavailable',
     ensureConnected: unavailable,
     setTransaction: unavailable,
     getTransaction: unavailable,
@@ -50,10 +52,13 @@ const unavailableSessionStore = () => {
 };
 
 export const sessionStore = (() => {
+  const onVercel = isVercelRuntime();
   try {
     return createSessionStore({
       redisUrl: process.env.REDIS_URL,
       sessionTtlSeconds: Number(process.env.SESSION_TTL_SECONDS ?? ONE_YEAR_SECONDS),
+      fallbackToMemory: !onVercel,
+      requireRedis: onVercel,
     });
   } catch {
     // Keep the serverless module alive so /healthz can report the configuration failure.
@@ -115,12 +120,20 @@ export function createRequestHandler({ baseUrl: base = baseUrl, store = sessionS
     const tokenMatch = req.headers.authorization?.match(/^Bearer (.+)$/);
     try {
       if (req.method === 'GET' && url.pathname === '/healthz') {
+        const storeMode = store?.isUnavailable || store?.storeMode === 'unavailable'
+          ? 'unavailable'
+          : (store?.isInMemory || store?.storeMode === 'memory' ? 'memory' : 'redis');
         try {
           await store.ensureConnected();
-          if (typeof store.client?.ping === 'function') await store.client.ping();
-          return json(res, 200, { ok: true });
+          if (typeof store.client?.ping === 'function') {
+            const pong = await store.client.ping();
+            if (pong !== undefined && pong !== 'PONG') {
+              throw new Error('Unexpected Redis ping response.');
+            }
+          }
+          return json(res, 200, { ok: true, store: storeMode });
         } catch {
-          return json(res, 503, { ok: false, error: 'Session store unavailable.' });
+          return json(res, 503, { ok: false, store: storeMode, error: 'Session store unavailable.' });
         }
       }
       if (req.method === 'GET' && url.pathname === '/v1/oauth/github/start') {
