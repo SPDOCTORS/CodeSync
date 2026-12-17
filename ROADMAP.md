@@ -2,11 +2,13 @@
 
 ## Restore and verify the production deployment
 
-1. Deploy the hardened `/healthz` store-mode reporting and Vercel fail-closed Redis guard, then confirm `https://code-sync-rho-brown.vercel.app/healthz` returns HTTP 200 with `{"ok":true,"store":"redis"}`.
-2. Confirm OAuth start redirects to `github.com`, complete sign-in in Chrome, and verify the opaque extension session survives a backend instance restart.
-3. Reload the unpacked extension from `dist/` without removing it or clearing storage. Sign in, enter `SPDOCTORS/Competitive-Programming`, and choose **Use this repository**. Do not create another repository.
-4. Inspect the preserved queue and retry an existing failed submission where appropriate. Verify one `commit-confirmed` diagnostic and the corresponding file and commit in `SPDOCTORS/Competitive-Programming`.
+1. [x] Deploy the hardened `/healthz` store-mode reporting and Vercel fail-closed Redis guard; live health returns HTTP 200 with `{"ok":true,"store":"redis"}`.
+2. [x] Confirm OAuth start redirects to GitHub and complete interactive sign-in in Chrome. The opaque session supported repository verification and multiple sequential serverless GitHub writes through Redis.
+3. [x] Reload the unpacked extension from `dist/` without removing it or clearing storage, then verify the existing `SPDOCTORS/Competitive-Programming` repository without creating another repository.
+4. [x] Resume and drain the preserved queue. Confirm commit `a637f98` and `Codeforces/1100/1899B-250-Thousand-Tons-of-TNT-402537633.py` in `SPDOCTORS/Competitive-Programming`; finish with 566 synced and no queued or failed items.
 
-## After the first verified commit
+## After the first verified commit (95% production readiness)
 
-Review remaining adapter behavior using real Accepted submissions across LeetCode, Codeforces, CodeChef, CSES, and AtCoder (verifying duplicate prevention), prioritize proven defects, and deploy small tested fixes. Keep new feature work separate until the end-to-end path is verified.
+1. [ ] **Pending manual test**: Verify live Accepted-submission capture and duplicate prevention in Chrome across LeetCode, Codeforces, CodeChef, CSES, and AtCoder against `SPDOCTORS/Competitive-Programming`.
+2. [ ] **Pending manual test**: Trigger an explicit forced Vercel production restart/redeploy and confirm the existing Chrome extension session remains authenticated via Redis without re-signing in.
+3. Review any proven defects from the live adapter matrix, deploy small tested fixes only if confirmed, and keep new feature work separate until these pending manual checks pass.
